@@ -226,6 +226,42 @@ async function findExistingOpportunity(
   return payload.opportunities?.[0] ?? null;
 }
 
+async function resolveSdrPipeline(installation: HighLevelInstallation) {
+  const response = await highLevelFetch(
+    installation,
+    `/opportunities/pipelines?locationId=${encodeURIComponent(installation.locationId)}`,
+    { method: "GET", headers: { Version: "2021-07-28" } },
+  );
+  if (!response.ok) throw new Error(`HighLevel recusou a consulta do funil SDR (${response.status}).`);
+  const payload = (await response.json()) as { pipelines?: Pipeline[] };
+  const pipeline = payload.pipelines?.find((item) => comparableName(item.name) === "funil sdrs");
+  const stage = pipeline?.stages?.find((item) => comparableName(item.name).startsWith("novo lead"));
+  if (!pipeline || !stage) throw new Error("Funil SDRs ou etapa Novo lead não encontrado.");
+  return { pipelineId: pipeline.id, pipelineStageId: stage.id };
+}
+
+async function ensureSdrOpportunity(installation: HighLevelInstallation, contactId: string, lead: HighLevelLead) {
+  const pipeline = await resolveSdrPipeline(installation);
+  if (await findExistingOpportunity(installation, contactId, pipeline.pipelineId)) return "existing" as const;
+  const customFields = await resolveOpportunityCustomFields(installation, lead);
+  const response = await highLevelFetch(installation, "/opportunities/", {
+    method: "POST",
+    headers: { Version: "v3" },
+    body: JSON.stringify({
+      locationId: installation.locationId,
+      ...pipeline,
+      contactId,
+      name: `${lead.fullName} — ${lead.result.creditType === "property" ? "Imóvel" : "Automóvel"}`,
+      status: "open",
+      monetaryValue: lead.result.creditValue,
+      source: "Simulador SaResolve",
+      customFields,
+    }),
+  });
+  if (!response.ok) throw new Error(`HighLevel recusou a oportunidade no SDR (${response.status}): ${await response.text()}`);
+  return "created" as const;
+}
+
 function simulationNoteBody(lead: HighLevelLead) {
   const result = lead.result;
   const type = result.creditType === "property" ? "Imóvel" : "Automóvel";
@@ -414,12 +450,16 @@ export async function syncLeadToHighLevel(lead: HighLevelLead) {
     noteStatus = "created";
   }
 
+  const sdrOpportunityStatus = await ensureSdrOpportunity(installation, contactId, lead);
+
   return {
     status: "sent" as const,
     contactId,
     contactWasCreated: contactPayload.new === true,
     opportunityStatus,
+    sdrOpportunityStatus,
     noteStatus,
     locationId: installation.locationId,
   };
 }
+
